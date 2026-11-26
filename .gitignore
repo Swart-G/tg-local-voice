@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+/artifacts/*
+!/artifacts/local_voice.plugin
+*.keystore
+*.jks
+.idea/
+
+
+__pycache__/
+*.pyc

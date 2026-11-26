@@ -1,0 +1,111 @@
+"""Synthetic round-video and local text test. Never accesses chats or sends Telegram messages."""
+__id__ = "local_voice_round_text_probe"
+__name__ = "Round and text synthetic probe"
+__version__ = "0.2.1"
+from base_plugin import BasePlugin
+from android_utils import run_on_ui_thread
+from java import dynamic_proxy, jarray
+from java.lang import Object, Runnable
+from android.content import Context
+from android.os import Handler, Looper, Messenger, Message, SystemClock
+from org.telegram.messenger import ApplicationLoader
+import json
+
+class Reply(dynamic_proxy(Handler.Callback)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+    def handleMessage(self, *args):
+        msg = next((v for v in args if isinstance(v, Message)), None)
+        if msg is not None: self.callback(msg)
+        return True
+class Timer(dynamic_proxy(Runnable)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+    def run(self, *args): self.callback()
+
+class Probe(BasePlugin):
+    def on_plugin_load(self):
+        self.engine = None
+        run_on_ui_thread(self.begin)
+    def begin(self):
+        try:
+            self.context = ApplicationLoader.applicationContext
+            self.callback = Reply(self.result)
+            self.handler = Handler(Looper.getMainLooper(), self.callback)
+            self.reply = Messenger(self.handler)
+            self.timer = Timer(lambda: self.fail("timeout"))
+            self.engine = EmbeddedLoader(self.context)
+            self.path = str(self.context.getCacheDir().getAbsolutePath()) + "/round-synthetic.mp4"
+            with open(self.path, "wb") as f: f.write(base64.b64decode(VIDEO))
+            self.phases = ["round", "normalize", "summarize", "summarize_long", "text_cancel", "normalize_recovery"]
+            self.reports = []
+            self.next()
+        except Exception as e: self.fail(str(e))
+    def next(self):
+        if not self.phases:
+            self.log("ROUND_TEXT_SUITE PASS " + json.dumps(self.reports, ensure_ascii=False))
+            self.close()
+            return
+        self.phase = self.phases.pop(0)
+        self.sequence, self.partials, self.cancelled = 0, 0, False
+        self.preview = ""
+        self.began = int(SystemClock.elapsedRealtime())
+        self.handler.postDelayed(self.timer, 660000)
+        if self.phase == "round": self.engine.start(self.phase, self.path, self.reply, video=True)
+        else:
+            source = "ну значит анна встречаемся завтра в 10:00 у метро я я принесу 2 документа пожалуйста не опаздывай"
+            if self.phase == "summarize_long":
+                source = ("Анна, встречаемся завтра в 10:00 у метро. Я принесу 2 документа. Пожалуйста, не опаздывай. "
+                          "Обсуждали много лишних подробностей о погоде, о том, как неудобно было ехать вчера, "
+                          "о ремонте дороги и о том, что долго искали нужный адрес. Эти подробности не влияют "
+                          "на время встречи. Также долго повторяли, что поговорим о повседневных делах при встрече. ") * 6
+            self.source = source
+            mode = "summarize" if self.phase.startswith("summarize") else "normalize"
+            self.engine.edit(self.phase, source, mode, self.reply)
+    def result(self, event):
+        try:
+            data = event.getData()
+            token, kind = str(data.getString("request_id")), int(event.what)
+            error = str(data.getString("error"))
+            assert token == self.phase
+            seq = int(data.getInt("sequence"))
+            assert seq > self.sequence
+            self.sequence = seq
+            if kind in (101, 106, 107):
+                self.log("ROUND_TEXT_NOTICE " + self.phase + " " + str(kind) + " " + error)
+                return
+            if kind == 102:
+                self.partials += 1
+                self.preview = str(data.getString("text"))
+                if self.phase == "text_cancel" and not self.cancelled:
+                    self.cancelled = True
+                    self.engine.cancel(token)
+                return
+            if self.phase == "text_cancel": assert kind == 105 and self.partials > 0
+            else:
+                assert kind == 103, error
+                result = str(data.getString("text"))
+                assert len(result) > 10
+                if self.phase != "round":
+                    assert "10:00" in result and "2" in result and "не" in result.lower()
+                    if self.phase.startswith("summarize"):
+                        assert len(result) < len(self.source)
+                        assert "анна просит" not in result.lower()
+                    self.log("SYNTHETIC_TEXT " + self.phase + " " + result)
+            self.reports.append(dict(phase=self.phase, kind=kind, partials=self.partials,
+                                     elapsedMs=int(SystemClock.elapsedRealtime())-self.began))
+            self.handler.removeCallbacks(self.timer)
+            self.next()
+        except Exception as e: self.fail(type(e).__name__ + " " + str(e) + " synthetic_preview=" + self.preview)
+    def fail(self, error):
+        self.log("ROUND_TEXT_SUITE FAIL " + error)
+        self.close()
+    def close(self):
+        if hasattr(self, "timer"): self.handler.removeCallbacks(self.timer)
+        if self.engine:
+            engine, self.engine = self.engine, None
+            engine.close()
+        if hasattr(self, "path") and os.path.exists(self.path): os.unlink(self.path)
+    def on_plugin_unload(self): run_on_ui_thread(self.close)

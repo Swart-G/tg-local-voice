@@ -1,0 +1,476 @@
+"""AyuGram Full: voice button -> embedded Google engine -> streaming message preview and cache.
+
+No network client, API credentials, outgoing messages or transcript telemetry.
+"""
+__id__ = "local_voice"
+__name__ = "Локальная расшифровка"
+__description__ = "Голосовые и кружки: локальная расшифровка, нормализация и суммаризация."
+__version__ = "0.5.4"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["media", "integrations"]
+
+import uuid
+from base_plugin import BasePlugin, MethodHook, MenuItemData, MenuItemType, HookResult, HookStrategy
+from hook_utils import find_class, get_private_field, set_private_field
+from android_utils import run_on_ui_thread
+from java import jarray, dynamic_proxy
+from java.lang import Object, Boolean, Long, Runnable
+from java.io import File
+from android.content import Context
+from android.os import Handler, Looper, Messenger, Message, Process
+from android.widget import Toast
+from org.telegram.messenger import ApplicationLoader, FileLoader, MessagesStorage, NotificationCenter, UserConfig
+from org.telegram.ui.Components import TranscribeButton
+
+
+
+class CallbackHook(MethodHook):
+    def __init__(self, callback):
+        self.callback = callback
+
+    def before_hooked_method(self, param):
+        self.callback(param)
+
+
+class StreamReply(dynamic_proxy(Handler.Callback)):
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def handleMessage(self, *args):
+        # AyuGram's Chaquopy fork also supplies the Java proxy receiver.
+        message = next((arg for arg in args if isinstance(arg, Message)), None)
+        if message is not None:
+            self.callback(message)
+        return True
+
+
+class StreamTimeout(dynamic_proxy(Runnable)):
+    def __init__(self, plugin, token):
+        super().__init__()
+        self.plugin, self.token = plugin, token
+
+    def run(self, *args):
+        self.plugin._abort(self.token, "Превышено время ожидания расшифровки")
+
+
+class LocalVoicePlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.pending = None
+        self.engine = None
+        self.archive = None
+        self.active = True
+        # Defence in depth: an incompatible button hook must never silently use cloud ASR.
+        self.add_hook("TL_messages_transcribeAudio")
+        button = find_class("org.telegram.ui.Components.TranscribeButton")
+        if not button:
+            raise RuntimeError("Классы клиента несовместимы с локальной расшифровкой")
+        self.hook_all_methods(button, "onTap", CallbackHook(self._tap))
+        self.hook_all_methods(button, "transcribePressed", CallbackHook(self._pressed))
+        self.hook_all_methods(button, "isTranscribing", CallbackHook(self._is_transcribing))
+        cell = find_class("org.telegram.ui.Cells.ChatMessageCell")
+        self.hook_all_methods(cell, "setMessageObject", CallbackHook(self._round_layout))
+        # ChatMessageCell.updateWaveform uses this message-scoped predicate before
+        # checking waveform, preview, send state and TTL. Keep those UI guards,
+        # but make our local voice engine available without a server trial quota.
+        availability_hooks = self.hook_all_methods(
+            button, "isFreeTranscribeInChat", CallbackHook(self._local_available))
+        if not availability_hooks:
+            raise RuntimeError("Не удалось подключить штатную кнопку расшифровки")
+        self.add_menu_item(MenuItemData(
+            menu_type=MenuItemType.MESSAGE_CONTEXT_MENU,
+            text="Расшифровать локально", icon="msg_voice_text",
+            condition="message != null && (message.isVoice() || message.isRoundVideo())",
+            on_click=lambda context: self._start(context.get("message")),
+        ))
+        transcript_condition = ("message != null && (message.isVoice() || message.isRoundVideo())"
+            " && message.messageOwner != null && message.messageOwner.voiceTranscriptionFinal"
+            " && message.messageOwner.voiceTranscription != null && !message.messageOwner.voiceTranscription.isEmpty()")
+        for title, mode in [("Нормализация", "normalize"),
+                            ("Суммаризация", "summarize"),
+                            ("Вернуть исходную расшифровку", "restore")]:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.MESSAGE_CONTEXT_MENU, text=title, icon="msg_edit",
+                condition=transcript_condition,
+                on_click=lambda context, action=mode: self._edit(context.get("message"), action)))
+        self.log("local_voice: hooks registered; cloud transcription blocked")
+        run_on_ui_thread(self._refresh_rounds)
+
+    def _local_available(self, param):
+        message = param.args[0]
+        if self.active and message and message.messageOwner and self._supported(message):
+            param.setResult(Boolean(True))
+
+    def _is_transcribing(self, param):
+        message = param.args[0]
+        if (self.pending and message and self._key(message) == self.pending["key"]
+                and not self.pending["message"].messageOwner.voiceTranscriptionFinal):
+            param.setResult(Boolean(True))
+
+    def _round_layout(self, param):
+        message = param.args[0]
+        if (self.active and message and message.messageOwner and message.isRoundVideo()
+                and message.messageOwner.voiceTranscriptionOpen):
+            # Populate the actual native list. ART may inline the getter in
+            # MessageObject, so hooking that getter alone does not fix layout.
+            TranscribeButton.openVideoTranscription(message)
+
+    def _refresh_rounds(self):
+        try:
+            from org.telegram.ui import LaunchActivity
+            fragment = LaunchActivity.instance.getLastFragment()
+            recycler = fragment.getChatListView()
+            for index in range(recycler.getChildCount()):
+                cell = recycler.getChildAt(index)
+                try:
+                    message = cell.getMessageObject()
+                    if message and message.isRoundVideo() and message.messageOwner.voiceTranscriptionOpen:
+                        TranscribeButton.openVideoTranscription(message)
+                        cell.forceResetMessageObject()
+                        cell.requestLayout()
+                        cell.invalidate()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def on_plugin_unload(self):
+        self.active = False
+        if self.pending:
+            self._abort(self.pending["token"], None)
+        if self.engine:
+            engine, self.engine = self.engine, None
+            run_on_ui_thread(engine.close)
+
+    def pre_request_hook(self, request_name, account, request):
+        if request_name == "TL_messages_transcribeAudio":
+            return HookResult(strategy=HookStrategy.CANCEL)
+        return HookResult()
+
+    def _notice(self, text):
+        run_on_ui_thread(lambda: Toast.makeText(
+            ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show())
+
+    def _tap(self, param):
+        param.setResult(None)
+        try:
+            button = param.thisObject
+            cell = get_private_field(button, "parent")
+            message = cell.getMessageObject() if cell else None
+            set_private_field(button, "pressed", False)
+            if self._supported(message):
+                if self.pending and self._key(message) == self.pending["key"]:
+                    self._abort(self.pending["token"], "Расшифровка отменена")
+                    return
+                owner = message.messageOwner
+                if owner.voiceTranscription and owner.voiceTranscriptionFinal:
+                    opened = bool(owner.voiceTranscriptionOpen)
+                    if message.isRoundVideo():
+                        opened = opened and bool(TranscribeButton.isVideoTranscriptionOpen(message))
+                    self._toggle(message, not opened)
+                else:
+                    self.log("local_voice: native button requested transcription")
+                    self._start(message)
+            else:
+                self._notice("Поддерживаются голосовые и видеосообщения-кружки")
+        except Exception as error:
+            self.log("local_voice: button hook failed: " + type(error).__name__)
+            self._notice("Кнопка клиента несовместима. Используйте пункт «Расшифровать локально».")
+
+    def _pressed(self, param):
+        param.setResult(None)
+        try:
+            message, opened = param.args[0], bool(param.args[1])
+            if self.pending and message and self._key(message) == self.pending["key"]:
+                self._abort(self.pending["token"], "Расшифровка отменена")
+                return
+            if not self._supported(message):
+                self._notice("Поддерживаются голосовые и видеосообщения-кружки")
+            elif not opened or (message.messageOwner.voiceTranscription and
+                                message.messageOwner.voiceTranscriptionFinal):
+                self._toggle(message, opened)
+            else:
+                self._start(message)
+        except Exception:
+            self._notice("Не удалось начать локальную расшифровку")
+
+    @staticmethod
+    def _supported(message):
+        return bool(message and message.messageOwner and (message.isVoice() or message.isRoundVideo()))
+
+    def _archive(self):
+        if self.archive is None:
+            import os
+            root = str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath())
+            self.archive = TranscriptArchive(os.path.join(root, "local_voice_originals"))
+        return self.archive
+
+    @staticmethod
+    def _identity(message):
+        user = int(UserConfig.getInstance(message.currentAccount).getClientUserId())
+        return (user, int(message.getDialogId()), int(message.getId()))
+
+    def _edit(self, message, mode):
+        if not self.active or not self._supported(message):
+            return
+        if self.pending:
+            self._notice("Дождитесь обработки; нажатие кнопки сообщения отменяет её")
+            return
+        owner = message.messageOwner
+        if not owner.voiceTranscriptionFinal or not owner.voiceTranscription:
+            self._notice("Сначала расшифруйте сообщение")
+            return
+        if int(getattr(owner, "ttl", 0)) or int(getattr(owner, "ttl_seconds", 0)):
+            self._notice("Обработка исчезающих сообщений не поддерживается")
+            return
+        current = str(owner.voiceTranscription)
+        token = str(uuid.uuid4())
+        try:
+            archive = self._archive()
+            identity = self._identity(message)
+            if mode == "restore":
+                data = archive.read(identity, current)
+                if not data:
+                    self._notice("Для этой расшифровки исходный текст не сохранён")
+                    return
+                if not TranscribeButton.finishTranscription(message, owner.voiceTranscriptionId, data["original"]):
+                    raise RuntimeError("Original restore failed")
+                self._toggle(message, True)
+                self._notice("Исходная расшифровка восстановлена")
+                return
+            if mode not in ("normalize", "summarize"):
+                return
+            if len(current) > 12_000:
+                self._notice("Обработка текста ограничена 12 000 символами")
+                return
+            archive.remember(identity, current)
+            context = ApplicationLoader.applicationContext
+            if self.engine is None:
+                self.engine = EmbeddedLoader(context)
+            fields = ("voiceTranscription", "voiceTranscriptionId", "voiceTranscriptionFinal",
+                      "voiceTranscriptionOpen", "voiceTranscriptionForce")
+            callback = StreamReply(self._stream_event)
+            handler = Handler(Looper.getMainLooper(), callback)
+            timeout = StreamTimeout(self, token)
+            self.pending = dict(token=token, key=self._key(message), message=message,
+                operation=mode, engine="google_nano_text", user=identity[0], context=context,
+                callback=callback, handler=handler, reply=Messenger(handler), sequence=0,
+                snapshot={field: getattr(owner, field) for field in fields},
+                local_id=-int(token.replace("-", "")[:15], 16), timeout=timeout, partials=0,
+                service_uid=int(Process.myUid()))
+            handler.postDelayed(timeout, 610_000)
+            owner.voiceTranscriptionFinal = False
+            self._notify(message, current, False, self.pending["local_id"])
+            self.engine.edit(token, current, mode, self.pending["reply"])
+            self._notice("Нормализация на устройстве…" if mode == "normalize" else "Суммаризация на устройстве…")
+        except Exception as error:
+            self.log("local_voice: text edit failed: " + type(error).__name__)
+            self._abort(token, "Не удалось обработать текст локально")
+
+    @staticmethod
+    def _key(message):
+        return (int(message.currentAccount), int(message.getDialogId()), int(message.getId()))
+
+    def _media_file(self, message):
+        loader = FileLoader.getInstance(message.currentAccount)
+        owner = message.messageOwner
+        candidates = []
+        if owner.attachPath:
+            candidates.append(("attach", lambda: File(owner.attachPath)))
+        candidates.extend([
+            ("message", lambda: loader.getPathToMessage(owner)),
+            # Round videos can live in MEDIA_DIR_CACHE even when the normal
+            # message lookup points to the persistent videos directory.
+            ("cache", lambda: loader.getPathToMessage(owner, True, False)),
+            ("document_cache", lambda: loader.getPathToAttach(message.getDocument(), True)),
+            ("document", lambda: loader.getPathToAttach(message.getDocument(), False)),
+        ])
+        checks = []
+        for label, resolve in candidates:
+            try:
+                file = resolve()
+                available = bool(file and file.isFile() and file.length() > 0)
+                checks.append(label + "=" + str(available))
+                if available:
+                    self.log("local_voice: media source=" + label)
+                    return file
+            except Exception:
+                checks.append(label + "=error")
+        self.log("local_voice: media unavailable " + ",".join(checks))
+        return None
+
+    def _start(self, message):
+        if not self.active or not self._supported(message):
+            return
+        if self.pending:
+            self._notice("Дождитесь расшифровки; повторное нажатие её кнопки отменяет запрос")
+            return
+        token = str(uuid.uuid4())
+        try:
+            context = ApplicationLoader.applicationContext
+            file = self._media_file(message)
+            if file is None:
+                self._notice("Сначала скачайте сообщение в AyuGram, затем повторите")
+                return
+            if self.engine is None:
+                self.engine = EmbeddedLoader(context)
+            owner = message.messageOwner
+            fields = ("voiceTranscription", "voiceTranscriptionId", "voiceTranscriptionFinal",
+                      "voiceTranscriptionOpen", "voiceTranscriptionForce")
+            callback = StreamReply(self._stream_event)
+            handler = Handler(Looper.getMainLooper(), callback)
+            timeout = StreamTimeout(self, token)
+            self.pending = dict(token=token, key=self._key(message), message=message, operation="asr", engine="google_advanced",
+                user=int(UserConfig.getInstance(message.currentAccount).getClientUserId()),
+                context=context,
+                callback=callback, handler=handler, reply=Messenger(handler),
+                sequence=0, snapshot={field: getattr(owner, field) for field in fields},
+                local_id=-int(token.replace("-", "")[:15], 16), timeout=timeout, partials=0,
+                service_uid=int(Process.myUid()))
+            handler.postDelayed(timeout, 610_000)
+            owner.voiceTranscription = ""
+            owner.voiceTranscriptionId = self.pending["local_id"]
+            owner.voiceTranscriptionFinal = False
+            owner.voiceTranscriptionOpen = True
+            owner.voiceTranscriptionForce = True
+            self._notify(message, "", False, self.pending["local_id"])
+            self.engine.start(token, str(file.getAbsolutePath()), self.pending["reply"], video=bool(message.isRoundVideo()))
+            self.log("local_voice: embedded recognition requested")
+        except Exception as error:
+            import traceback
+            frames = ";".join(f"{f.name}:{f.lineno}" for f in traceback.extract_tb(error.__traceback__))
+            self.log("local_voice: stream start failed: " + type(error).__name__ + " at " + frames)
+            self._abort(token, "Не удалось запустить встроенный движок.")
+
+    def _still_matches(self, p):
+        message = p["message"]
+        return (self.active and self._key(message) == p["key"] and
+            int(UserConfig.getInstance(message.currentAccount).getClientUserId()) == p["user"])
+
+    def _stream_event(self, event):
+        p = self.pending
+        if not p or int(event.sendingUid) != p["service_uid"]:
+            return
+        data = event.getData()
+        if str(data.getString("request_id")) != p["token"]:
+            return
+        if not self._still_matches(p):
+            self._abort(p["token"], "Исходный аккаунт или сообщение изменились")
+            return
+        if str(data.getString("engine")) != p["engine"]:
+            self._abort(p["token"], "Неожиданный движок распознавания")
+            return
+        sequence = int(data.getInt("sequence"))
+        if sequence <= p["sequence"]:
+            return
+        p["sequence"] = sequence
+        kind = int(event.what)
+        if kind == 101:
+            self.log("local_voice: embedded recognition started")
+            return
+        if kind == 107:
+            return
+        if kind == 106:
+            self._notice("Google загружает локальную модель. Дождитесь завершения.")
+            return
+        if kind in (104, 105):
+            error = str(data.getString("error"))
+            notices = {"MIC_PERMISSION_REQUIRED": "Разрешите микрофон для AyuGram в настройках Android",
+                       "BUSY": "Локальный движок занят", "CANCELLED": "Обработка отменена",
+                       "TEXT_MODEL_UNAVAILABLE": "Локальная модель обработки текста недоступна",
+                       "SYSTEM_PROMPT_UNAVAILABLE": "Модель не поддерживает инструкции для обработки текста",
+                       "TEXT_TOO_LONG": "Обработка текста ограничена 12 000 символами",
+                       "TEXT_NUMBERS_CHANGED": "Модель изменила числа. Прежний текст восстановлен",
+                       "TEXT_INCOMPLETE": "Модель не завершила ответ. Прежний текст восстановлен",
+                       "NO_AUDIO_TRACK": "В кружке не найдена звуковая дорожка",
+                       "SUMMARY_NOT_SHORTER": "Модель не сократила текст. Прежний вариант восстановлен"}
+            fallback = ("Не удалось обработать текст. Прежний вариант восстановлен"
+                        if p["operation"] != "asr" else "Локальная расшифровка завершилась ошибкой")
+            self._abort(p["token"], notices.get(error, fallback))
+            return
+        if kind not in (102, 103):
+            return
+        text = data.getString("text")
+        if not text or not str(text).strip() or len(str(text)) > 100_000:
+            self._abort(p["token"], "Получен некорректный результат")
+            return
+        try:
+            message = p["message"]
+            owner = message.messageOwner
+            owner.voiceTranscription = str(text)
+            owner.voiceTranscriptionId = p["local_id"]
+            owner.voiceTranscriptionFinal = kind == 103
+            owner.voiceTranscriptionOpen = True
+            owner.voiceTranscriptionForce = True
+            if kind == 102:
+                p["partials"] += 1
+                self._notify(message, str(text), False, p["local_id"])
+                if p["partials"] == 1:
+                    self.log("local_voice: first partial shown in message")
+            else:
+                if p["operation"] != "asr":
+                    self._archive().remember(self._identity(message), p["snapshot"]["voiceTranscription"], str(text))
+                if not TranscribeButton.finishTranscription(message, p["local_id"], str(text)):
+                    raise RuntimeError("Клиент не сохранил текст")
+                if p["operation"] == "asr":
+                    try:
+                        self._archive().discard(self._identity(message))
+                    except Exception:
+                        self.log("local_voice: old original backup cleanup failed")
+                self._toggle(message, True)
+                self.log("local_voice: stream completed; partials=" + str(p["partials"]))
+                self._cleanup(p)
+        except Exception as error:
+            self.log("local_voice: stream update failed: " + type(error).__name__)
+            self._abort(p["token"], "Не удалось обновить текст голосового")
+
+    @staticmethod
+    def _notify(message, text, final, local_id):
+        if message.isRoundVideo() and message.messageOwner.voiceTranscriptionOpen:
+            TranscribeButton.openVideoTranscription(message)
+        NotificationCenter.getInstance(message.currentAccount).postNotificationName(
+            NotificationCenter.voiceTranscriptionUpdate,
+            jarray(Object)([message, Long(local_id), text,
+                           Boolean(message.messageOwner.voiceTranscriptionOpen), Boolean(final)]))
+
+    def _abort(self, token, notice):
+        p = self.pending
+        if not p or p["token"] != token:
+            if notice:
+                self._notice(notice)
+            return
+        try:
+            if self.engine:
+                try:
+                    self.engine.cancel(token)
+                except Exception:
+                    pass
+            self.pending = None
+            owner = p["message"].messageOwner
+            for field, value in p["snapshot"].items():
+                setattr(owner, field, value)
+            # Preview lives only in memory. Cancellation never writes it to the DB.
+            self._notify(p["message"], owner.voiceTranscription or "",
+                         owner.voiceTranscriptionFinal, p["local_id"])
+        finally:
+            self._cleanup(p)
+        if notice:
+            self._notice(notice)
+
+    def _cleanup(self, p):
+        if self.pending is p:
+            self.pending = None
+        p["handler"].removeCallbacks(p["timeout"])
+
+    @staticmethod
+    def _toggle(message, opened):
+        owner = message.messageOwner
+        owner.voiceTranscriptionOpen = opened
+        if opened and message.isRoundVideo():
+            TranscribeButton.openVideoTranscription(message)
+        MessagesStorage.getInstance(message.currentAccount).updateMessageVoiceTranscriptionOpen(
+            message.getDialogId(), message.getId(), owner)
+        NotificationCenter.getInstance(message.currentAccount).postNotificationName(
+            NotificationCenter.voiceTranscriptionUpdate,
+            jarray(Object)([message, None, None, Boolean(opened), Boolean(True)]))

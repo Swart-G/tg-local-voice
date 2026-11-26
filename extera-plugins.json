@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "Локальная расшифровка",
+  "description": "Расшифровка голосовых и кружков на Android.",
+  "plugins": [
+    {
+      "id": "local_voice",
+      "name": "Локальная расшифровка",
+      "version": "0.5.4",
+      "description": "Голосовые и кружки: локальная расшифровка, нормализация и суммаризация.",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "media",
+        "integrations"
+      ],
+      "file": "artifacts/local_voice.plugin",
+      "sha256": "1cdbfff44527514b90328ba33cf3dbbdf441f439abfdea34273298e79b9e8c14",
+      "size": 1106654
+    }
+  ]
+}

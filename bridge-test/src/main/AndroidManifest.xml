@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries><package android:name="dev.local.voice" /></queries>
+    <application android:label="ASR bridge test" android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".BridgeTestActivity" android:exported="true" />
+        <activity android:name=".StreamTestActivity" android:exported="true" />
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="dev.local.bridgetest.provider" android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths" />
+        </provider>
+    </application>
+</manifest>
